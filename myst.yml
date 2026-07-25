@@ -1,0 +1,95 @@
+# See docs at: https://mystmd.org/guide/frontmatter
+version: 1
+project:
+  id: neuralrnn-docs
+  title: NeuralRNN
+  description: A unified framework for RNN methods in cognitive neuroscience
+  keywords: [RNN, computational-neuroscience, dynamical-systems]
+  github: ChenHH730/NeuralRNN
+  # authors: []
+  license:
+    code: MIT
+  # To autogenerate a Table of Contents, run "jupyter book init --write-toc"
+  toc:
+    - file: index.md
+
+    - file: quickstarts/installation.md
+      title: Installation
+
+    - file: notebook/quickstart.ipynb
+      title: Quickstart
+    # - title: Quickstarts
+    #   children:
+    #     - file: quickstarts/installation.md
+    #       title: installation
+    #       title: quickstart
+        
+    - file: notebook/README.md
+      title: Examples
+      children:
+        - file: notebook/01_ctrnn_fixedpoints_paradigmA.ipynb
+          title: 1. Continuous-time RNN
+        - file: notebook/02_latent_circuit_paradigmB.ipynb
+          title: 2. Latent Circuit Inference
+        - file: notebook/03_custom_pipeline.ipynb
+          title: 3. Custom Pipeline
+        - file: notebook/04_EIRNN_paradigmA.ipynb
+          title: 4. E/I RNN
+        - file: notebook/05_plrnn_reconstruction_paradigmB.ipynb
+          title: 5. PLRNN Reconstruction
+        - file: notebook/06_tiny_RNN_paradigmB.ipynb
+          title: 6. tiny RNN
+        - file: notebook/07_lowrank_RNN_paradigmA.ipynb
+          title: 7. Low-rank RNN (for task optimization)
+        - file: notebook/08_lowrank_RNN_paradigmB.ipynb
+          title: 8. Low-rank RNN (for latent circuit inference)
+        - file: notebook/09_echo_state_network_paradigmA.ipynb
+          title: 9. Echo State Network
+        - file: notebook/10_constrained_RNN_paradigmA.ipynb
+          title: 10. Constrained RNN
+        - file: notebook/11_STP_RNN_paradigmA.ipynb
+          title: 11. STP RNN
+        - file: notebook/12_multitask_paradigmA.ipynb
+          title: 12. Multitask RNN
+        - file: notebook/13_flexible_multitask_paradigmA.ipynb
+          title: 13. Multitask RNN with shared dynamic motifs
+        - file: notebook/14_activation_paradigmA.ipynb
+          title: 14. Activation function comparison
+        - file: notebook/15_neural_sequence_paradigmA.ipynb
+          title: 15. Neural sequential activity vs. persistent activity
+        - file: notebook/16_connectome_rnn_paradigmB.ipynb
+          title: 16. Connectome RNN
+        - file: notebook/17_multi_area_rnn_paradigmA.ipynb
+          title: 17. Multi-area RNN
+
+    - title: API Documentation
+      children:
+        - file: api/reference.md
+          title: API
+        - file: notebook/cognitive_tasks.ipynb
+          title: Tasks
+        # - file: notebook/models.ipynb
+        #   title: Models
+        - file: notebook/objectives.ipynb
+          title: Objective
+
+site:
+  # template: ./_templates/book-theme
+  template: book-theme
+  options:
+    logo: assets/logo.svg            # logo
+    logo_dark: assets/logo_dark.svg  # logo for dark mode
+    logo_text: NeuralRNN
+    favicon: assets/favicon.ico      # favicon
+  actions:                           
+    - title: GitHub
+      url: https://github.com/ChenHH730/NeuralRNN
+  nav:                               
+    - title: Installation
+      url: /installation
+    - title: Quickstart
+      url: /quickstart
+    - title: Examples
+      url: /readme
+    - title: API
+      url: /reference

@@ -2,10 +2,13 @@
 __pycache__/
 *.py[codz]
 *$py.class
-
+CLAUDE.md
 # C extensions
 *.so
-
+_build/
+_templates/
+notebook/models/
+notebook/figs/
 # Distribution / packaging
 .Python
 build/
