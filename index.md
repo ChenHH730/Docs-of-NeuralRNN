@@ -21,10 +21,11 @@ Both paradigms share a unified set of model config, trainer, and analysis tools.
 
 :::{card} 
 :header: **📖 Examples**
-:link: notebooks/README.md
+:link: notebook/README.md
 Examples of NeuralRNN
 1. Task Optimization  
 2. Dynamical System Reconstruction
+3. Model Usage
 :::
 
 
