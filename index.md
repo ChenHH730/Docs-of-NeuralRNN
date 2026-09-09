@@ -6,14 +6,17 @@
 1. **Task Optimization**([1](https://doi.org/10.1371/journal.pcbi.1004792),[2](https://doi.org/10.1016/j.neuron.2021.01.022)): Train RNNs on cognitive tasks, then reverse-engineer how they perform computation. The goal is to use RNNs as a proxy for cognitive computation.
 2. **Dynamical System Reconstruction (DSR)**([3](https://doi.org/10.1038/s41583-023-00740-7),[4](https://doi.org/10.1038/s41586-025-09142-4)): Fit generative RNNs directly from neural/behavioral time series that can reproduce the dynamical properties of the target system .
 
-Both paradigms share a unified set of model config, trainer, and analysis tools. **The only difference between the two paradigms is the Objective**: Paradigm A aims to optimize output for cognitive task performance, while Paradigm B aims to construct a dynamical system isomorphic to the target neural activity. Moreover, DSR can also be applied to reconstruct the dynamics of TBO-trained models for interpretability analysis.
+Both paradigms share a unified set of model config, trainer, and analysis tools. **The only difference between the two paradigms is the Objective**: Task Optimization aims to optimize output for cognitive task performance, while DSR aims to construct a dynamical system isomorphic to the target neural activity. Moreover, DSR can also be applied to reconstruct the dynamics of TBO-trained models for interpretability analysis.
 
 ![fig1](assets/fig1.jpg)
+
+## Documents
 
 ::::{grid} 3
 :gutter: 3
 
-:::{card} **🚀 Quickstarts**
+:::{card} 
+:header: **🚀 Quickstarts**
 :link: quickstarts/installation.md
 1. Installation  
 2. Quickstart
@@ -22,17 +25,17 @@ Both paradigms share a unified set of model config, trainer, and analysis tools.
 :::{card} 
 :header: **📖 Examples**
 :link: notebook/README.md
-Examples of NeuralRNN
-1. Task Optimization  
-2. Dynamical System Reconstruction
-3. Model Usage
+1. Tutorials  
+2. Examples
 :::
 
 
-:::{card} **🔧 API Documentation**
+:::{card}
+:header: **🔧 API Documentation**
 :link: api/reference.md
 1. API
 2. Tasks
 3. Objectives
+4. RL
 :::
 ::::

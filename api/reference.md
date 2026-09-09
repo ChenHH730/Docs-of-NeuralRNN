@@ -1,6 +1,6 @@
 # NeuralRNN API Reference
 
-> **Version**: 0.3.5
+> **Version**: 0.4.0
 >
 > This document is the complete API reference for the NeuralRNN framework. It covers every public module, class, and function.
 
@@ -18,18 +18,25 @@ from neuralrnn import (
     AutoConfig, AutoModel, register_config, register_model,
     # Data
     BaseDataset, StandardScaler, CustomDataset,
-    CognitiveTaskDataset, ReconstructionDataset,
+    CognitiveTaskDataset, ReconstructionDataset, ContingencyDataset,
     DATASET_REGISTRY, DatasetSpec, load_dataset,
     # Training
     Trainer, TrainingArguments,
     Objective, SupervisedObjective, RegularizedSupervisedObjective,
     TeacherForcingObjective, BehavioralObjective, VariationalObjective,
-    ReconstructionObjective, ConstrainedSupervisedObjective,
+    ReconstructionObjective, ConstrainedSupervisedObjective, TDObjective,
     build_objective, register_objective, OBJECTIVE_REGISTRY, AutoObjective,
     masked_mse, masked_cross_entropy, masked_nll, loss_mse,
     activity_l2, weight_l2, weight_l1,
     orthogonality_penalty, model_orthogonality_penalty,
     accuracy_classification, accuracy_general,
+    # RL
+    ActorCriticConfig, ActorCriticModel,
+    make_env, register_env, ENV_REGISTRY, SyncVectorEnv,
+    RLTrainer, RLTrainingArguments,
+    PPOLoss, ReinforceLoss, build_rl_loss, register_rl_loss, RL_LOSS_REGISTRY,
+    NStepReturns, GAE, build_return_estimator,
+    RecurrentRolloutBuffer, collect_episodes,
 )
 ```
 
@@ -115,7 +122,7 @@ Validation: `tau <= 0` and `alpha <= 0` raise `ValueError`; `alpha > 1` warns (E
 | `lowrank_rnn` | 20.0 | 100.0 | 0.2 |
 
 Discrete-map models (`shallow_plrnn`, `dend_plrnn`, `alrnn`) and gated models
-(`tiny_rnn`) have no Euler step and do not expose `alpha`.
+(`gated_rnn`, `tiny_rnn`) have no Euler step and do not expose `alpha`.
 
 ### Activation Functions: `activation`
 
@@ -1084,16 +1091,81 @@ class LatentCircuitModel(NeuralDynamicsModel):
 
 ---
 
-### Tiny RNN Model 
+### Gated RNN Models (GRU / LSTM)
 
-**Module**: `neuralrnn.models.tiny_rnn`
+**Module**: `neuralrnn.models.gated_rnn`
 
-Small GRU RNN (1-4 units) for behavioral prediction in reward-learning tasks. Ported from Ji-An, Benna & Mattar (2025), Nature.
+Single-layer gated recurrent models (`nn.GRU` / `nn.LSTM`) that take **raw inputs directly**
+(no input projection, unlike ctrnn/plrnn-style families), plus a linear readout.
+Two `model_type`s live in this one directory:
 
-#### `TinyRNNConfig`
+| `model_type` | Config / Model | Purpose |
+|---|---|---|
+| `gated_rnn` | `GatedRNNConfig` / `GatedRNNModel` | General GRU/LSTM modeling (e.g. gate-level interpretability à la Yang et al. 2020 LSTM) |
+| `tiny_rnn` | `TinyRNNConfig` / `TinyRNNModel` | GRU specialization for behavioral fitting (Ji-An, Benna & Mattar 2025, Nature) |
+
+The recurrent module is registered under a type-dependent attribute (`model.gru` /
+`model.lstm`, generic access via the `model.rnn` property), so legacy `tiny_rnn`
+checkpoints with `gru.*` state-dict keys keep loading unchanged.
+
+#### `GatedRNNConfig`
 
 ```python
-class TinyRNNConfig(NeuralRNNConfig):
+class GatedRNNConfig(NeuralRNNConfig):
+    model_type = "gated_rnn"
+
+    def __init__(
+        self,
+        input_dim: int = 1,
+        latent_dim: int = 32,
+        output_dim: int = 1,
+        rnn_type: str = "GRU",       # "GRU" or "LSTM" (case-insensitive)
+        trainable_h0: bool = False,  # Trainable initial hidden state
+        trainable_c0: bool = False,  # Trainable initial cell state (LSTM only)
+        dtype: str = "float32",      # "float32" | "float64"
+        **kwargs,
+    ) -> ...
+```
+
+#### `GatedRNNModel`
+
+```python
+@register_model("gated_rnn")
+class GatedRNNModel(NeuralDynamicsModel):
+    config_class = GatedRNNConfig
+
+    @property
+    def rnn(self) -> nn.Module: ...  # self.gru or self.lstm
+
+    # Manual single-step gate equations (analysis-compatible)
+    def recurrence(self, x_t, z_prev, *, inputs=None) -> Tensor: ...
+    def readout(self, z_t) -> Tensor: ...
+    def init_state(self, batch_size, device="cpu") -> Tensor: ...
+
+    # Efficient full-sequence forward (uses nn.GRU / nn.LSTM internally)
+    def forward(self, inputs, ...) -> DynamicsModelOutput: ...
+
+    # L1 norm of recurrent weights (weight_hh), for BehavioralObjective
+    def get_l1_loss(self) -> Tensor: ...
+```
+
+**LSTM state convention** (packed state, same precedent as `stp_rnn`): `init_state`
+returns `[h0, c0]` of width `2*M`; `recurrence` accepts either the packed `(B, 2M)`
+state or a plain hidden state `(B, M)` (cell state falls back to zeros, for analysis
+tools) and returns packed `(B, 2M)`; `forward` reports `states` as the hidden
+sequence `(B, T, M)`.
+
+Freeze groups: `input` / `recurrent` map to the cell's `weight_ih_l0` / `weight_hh_l0`
+(+ biases) under the type-dependent module name; `output` covers `readout_layer.*` /
+`readout_coef`; `h0` covers `h0` and `c0`.
+
+#### `TinyRNNConfig` / `TinyRNNModel`
+
+`TinyRNNConfig(GatedRNNConfig)` with `model_type = "tiny_rnn"` forces GRU and adds the
+paper-specific fields (signature unchanged from the legacy `models/tiny_rnn` module):
+
+```python
+class TinyRNNConfig(GatedRNNConfig):
     model_type = "tiny_rnn"
 
     def __init__(
@@ -1101,31 +1173,21 @@ class TinyRNNConfig(NeuralRNNConfig):
         input_dim: int = 3,         # [action, stage2, reward]
         latent_dim: int = 2,        # Hidden units (1-4 typically)
         output_dim: int = 2,        # Number of actions
-        rnn_type: str = "GRU",      # "GRU" (standard)
+        rnn_type: str = "GRU",      # only "GRU" is supported by TinyRNNModel
         readout_FC: bool = True,    # Fully-connected vs diagonal readout
         trainable_h0: bool = False, # Trainable initial hidden state
+        output_h0: bool = False,    # Prepend h0 readout to outputs (T+1 length)
         l1_weight: float = 1e-5,    # L1 regularization on recurrent weights
+        dtype: str = "float32",
         **kwargs,
     ) -> ...
 ```
 
-#### `TinyRNNModel`
-
-```python
-@register_model("tiny_rnn")
-class TinyRNNModel(NeuralDynamicsModel):
-    config_class = TinyRNNConfig
-
-    # GRU single-step (manual implementation using gru weights)
-    def recurrence(self, x_t, z_prev, *, inputs=None) -> Tensor: ...
-    def readout(self, z_t) -> Tensor: ...
-
-    # Efficient full-sequence forward (uses nn.GRU internally)
-    def forward(self, inputs, ...) -> DynamicsModelOutput: ...
-
-    # L1 regularization on recurrent weights
-    def get_l1_loss(self) -> Tensor: ...
-```
+`TinyRNNModel(GatedRNNModel)` only validates `rnn_type == "GRU"` and, when
+`readout_FC=False`, swaps the FC readout for a diagonal `readout_coef`
+(requires `latent_dim == output_dim`). State-dict keys are identical to the legacy
+module (`gru.*` + `readout_layer.*` or `readout_coef` + `h0`), so existing
+checkpoints load without migration.
 
 **Note**: Input is batch-first `(B, T, input_dim)`. With `output_h0=True` (matching the original tinyRNN implementation), the input at each trial is the **current** trial's `[action, stage2, reward]`, and the target is the **current** trial's action. Because the model prepends a readout of the initial hidden state `h0`, the effective alignment is `readout(h0)` → `action_0` and `readout(h_t)` → `action_t`. The legacy shifted-input convention (`input[t] = previous trial's observation`) is available via `input_format='shifted'` but performs worse with `output_h0=True` because the last observation is never fed into the network.
 
@@ -1445,6 +1507,29 @@ ds = ReconstructionDataset.from_npy(train_path, test_path=None, dt=None, **kwarg
 Typical pairings: `ReconstructionObjective` (teacher activity/behavior fit)
 for trial-aligned data, `TeacherForcingObjective` (GTF) for timeseries data.
 
+### `ContingencyDataset`
+
+**Module**: `neuralrnn.data.contingency_dataset` — registered name `"contingency"`,
+kind `"rl_experiment"`.
+
+Simulated Pavlovian contingency experiment for value-RNN (critic-only TD) research
+(port of Qian & Burrell 2024 `value_rnn/tasks/contingency.py`; tutorial:
+`notebook/19_value_rnn_paradigmA.ipynb`). Each trial: ITI (geometric, truncated
+`[8, 20]`, plus `iti_min=20`) → one-hot cue → ISI (`rew_times`, default 8 steps)
+→ reward (probability/size per cue, timing jitter ±`jitter`). Inputs: cue channels
++ reward channel (`input_dim = n_cues + 1 = 4`); target: reward channel.
+Modes: `"conditioning"` / `"degradation"` / `"cue-c"` set `rew_probs` / `cue_shown`
+(paper values: `[.75,0,0]`/`[.75,0,.75]` × cue C hidden or shown).
+
+```python
+ds = load_dataset("contingency", mode="conditioning", ntrials=10000,
+                  ntrials_per_episode=20, batch_size=12, seed=0)
+batch = ds.sample_batch()   # {"inputs": (B,T,4), "targets": (B,T,1), "mask": (B,T,1)}
+ds.episodes                 # list of episodes = lists of trial dicts (metadata)
+ds.episode_arrays(i)        # concatenated (X, y) of one episode
+ds.sample_trials(n)         # Trials object, single complete trials
+```
+
 ### Registry & `load_dataset`
 
 **Module**: `neuralrnn.data.registry`
@@ -1631,6 +1716,11 @@ class SupervisedObjective(Objective):
 
         Decision tasks can use either form: integer labels with argmax accuracy,
         or signed continuous targets (e.g. +1 / -1) with accuracy_general().
+
+        output_h0 alignment: for models whose config sets output_h0=True
+        (e.g. tiny_rnn), outputs carry one extra leading step (readout of the
+        initial state); when outputs.shape[1] == targets.shape[1] + 1 the
+        leading step is dropped automatically before the loss.
         """
 ```
 
@@ -1721,17 +1811,24 @@ def generalized_teacher_forcing(z_pred, z_obs, alpha) -> Tensor:
 #### `BehavioralObjective` (Tiny RNN)
 
 ```python
-class BehavioralObjective(Objective):
-    """Next-action NLL for behavioral fitting. Standard batch:
-    {"inputs": (B,T,input_dim), "targets": (B,T), "mask": (B,T)|None}
+class BehavioralObjective(SupervisedObjective):
+    def __init__(self, task_type: str = "classification",
+                 l1_weight: float | None = None):
+        """Next-action NLL for behavioral fitting. Standard batch:
+        {"inputs": (B,T,input_dim), "targets": (B,T), "mask": (B,T)|None}
 
-    Supports output_h0=True models: if model.config.output_h0 is True and
-    outputs.shape[1] == targets.shape[1] + 1, logits are sliced to logits[:, :-1]
-    before computing cross-entropy (matching original tinyRNN scores[:-1]).
+        Thin compatibility subclass of SupervisedObjective (classification):
+        the masked cross-entropy loss and the output_h0 alignment (leading
+        output step dropped when outputs are T+1 long, matching the original
+        tinyRNN scores[:-1]) come from the base class; this subclass adds the
+        tinyRNN-style L1 penalty on recurrent weights and the "nll" log entry.
 
-    Also adds L1 regularization automatically when model.config.l1_weight > 0
-    and the model provides get_l1_loss().
-    """
+        l1_weight: explicit coefficient; None (default) reads
+        model.config.l1_weight, 0 disables. The penalty is applied via
+        model.get_l1_loss() when the model provides it (gated_rnn family).
+
+        Logs: {"loss", "acc", "nll", ["l1"]}.
+        """
 ```
 
 
@@ -1808,6 +1905,24 @@ from neuralrnn.train.losses import masked_mse, activity_l2, accuracy_classificat
 loss = masked_mse(model_output, y_val, mask_val)
 reg = activity_l2(states, mask_val)
 acc = accuracy_classification(model_output, targets_val, mask_val)
+```
+
+#### `TDObjective` (critic-only TD learning)
+
+**Module**: `neuralrnn.train.objectives.td` — registered name `"td"`.
+
+TD(0) semi-gradient value learning for critic-only value models (any core with a
+scalar readout; the model's `forward` output is taken as `V_t`):
+
+    loss = masked MSE( V_t ,  r_{t+1} + gamma * V_{t+1}.detach() )
+
+The TD target uses `targets` as the reward stream; masking requires both `t` and
+`t+1` valid. Works with the generic `Trainer` — use `keep_best=True` to restore
+best-loss weights (reference: Qian & Burrell 2024 value-RNN, gamma = 0.83).
+
+```python
+obj = TDObjective(gamma=0.83)
+loss, logs = obj.compute_loss(model, batch)   # logs: {"loss", "mean_value"}
 ```
 
 ### Cross-Validation
@@ -2283,6 +2398,28 @@ def compute_population_covariances(X, labels) -> list[np.ndarray]:
     """List of (d, d) covariance matrices per population."""
 ```
 
+### CCA Alignment Across Views
+
+**Module**: `neuralrnn.analysis.cca`.
+
+Aligns hidden-unit activity recorded under several *views* (conditions,
+sessions, days) into one common latent space: z-score → per-view PCA at a
+variance threshold → multi-view regularized CCA (SUMCORR) on the PCA
+loadings, whose rows (units) are matched across views. Units must be matched
+across views (e.g. the same RNN probed under different conditions); time
+axes need not match. For two views the canonical correlations match
+`sklearn.cross_decomposition.CCA` (verified to ~2e-5); use this module for
+the full PCA pipeline, `n_views >= 3`, or a reusable projector for held-out
+activity.
+
+```python
+cca = fit_cca(activities, var_threshold=0.95, n_components=3, reg=0.0)
+#   activities: list of (T_i, H) activity matrices, one per view
+V = cca.transform(Z, view=i)       # (T, n_components) canonical projection
+pca_loadings(Z, var_threshold)     # z-score + PCA step alone
+multiset_cca(views, n_components, reg)   # SUMCORR CCA alone
+```
+
 ---
 
 ## 9. Visualization
@@ -2398,4 +2535,306 @@ def plot_trial_predictions(predictions, targets, *, mask=None,
     """Plot multiple trials: predicted vs target output traces.
     Handles dimension mismatches: integer class labels (B, T) are auto-expanded
     to one-hot when predictions is (B, T, O) with O > 1."""
+```
+---
+
+## 10. RL Layer
+
+On-policy reinforcement learning for recurrent agents contains four pluggable pieces:
+
+| piece | where | extension hook |
+|---|---|---|
+| envs | `neuralrnn.rl.envs` | `register_env(name, factory)` |
+| agent | `neuralrnn.models.actor_critic` | any registered core via `ActorCriticConfig.core_config` |
+| loss | `neuralrnn.rl.losses` | `@register_rl_loss(name)` |
+| trainer | `neuralrnn.rl.trainer` | `RLTrainer(agent, envs, args, loss=..., post_step_hook=...)` |
+
+Critic-only value learning (no policy, offline episodic data) does not need the
+RL trainer: use `TDObjective` (Section 7, `"td"`) with the generic `Trainer`,
+`ContingencyDataset` (Section 6, `"contingency"`) or any episodic dataset, and
+`neuralrnn.rl.probe` (10.7) for value/RPE analyses.
+
+### Environments
+
+**Module**: `neuralrnn.rl.envs`
+
+```python
+def make_env(name: str, **kwargs) -> Callable[[], gym.Env]:
+    """Return a thunk (gym-style factory). Registered names:
+    "echochoice"          — ECHOICE economic-choice battery (Battista 2026 port)
+    "plume"               — odor plume tracking (Singh 2023 port)
+    "maze"                — toroidal maze foraging + think action (Jensen 2024 port)
+    "neurogym:<Task>"     — wraps ngym.make(<Task>).unwrapped
+    "gym:<id>"            — wraps gym.make(<id>) + RecordEpisodeStatistics"""
+
+def register_env(name: str, factory: Callable[..., Callable]) -> None
+
+ENV_REGISTRY: dict[str, Callable]
+
+class SyncVectorEnv:
+    """Synchronous vector env (list of thunks). Old/new gym API shims,
+    auto-reset on termination with info["final_observation"]."""
+    def __init__(self, thunks: list[Callable])
+    def reset(self) -> np.ndarray                       # (N, obs_dim)
+    def step(self, actions) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict]]
+        # -> (obs, rewards, terms, truncs, infos); dones = terms | truncs
+
+class VecNormalize:  # in neuralrnn.rl.vecnormalize (SB3 semantics)
+    """Duck-typed wrapper around SyncVectorEnv: running obs normalization and
+    reward scaling by the discounted-return std (both clipped, default ±10).
+    Singh-2023 trains behind this (the reference's make_vec_envs applies SB3
+    VecNormalize to all 1-D-obs envs); fresh stats per curriculum stage."""
+
+class OnlineObsNorm:  # in neuralrnn.rl.vecnormalize
+    """Single-env wrapper for EVAL: online-updating obs normalization,
+    reproducing the reference's fresh training-mode VecNormalize around the
+    eval env. Rewards/infos pass through raw. Transparent attribute access
+    (incl. writes) to the wrapped env."""
+
+class EchoiceEnv(gym.Env):  # in neuralrnn.rl.envs.echoice
+    """Battista-2026 ECHOICE. 16-dim obs (rule one-hots 0-4, fixation flag 5,
+    quantities/10 on 6-10, probabilities on 11-15), Discrete(4) actions
+    (0=fixate, 1=A, 2=C(+B), 3=E(+D)), dt=20 ms.
+    rules: 0 standard, 1 risky, 2 sequential, 3 ternary, 4 bundle.
+    Keyword `rules=(...)` restricts the sampled task subset.
+    Episode info (info["episode"]) includes: rule, r, n_dec, n_corr, rt,
+    choice, t_fix, t_rule, t_go, na..ne, pa..pe, eva..eve, nc, ne, pc, pe, evc, eve."""
+
+class NeurogymEnvAdapter:  # in neuralrnn.rl.envs.neurogym_env
+    """Gymnasium-style adapter around a neurogym task (one env step = one dt).
+    Neurogym TrialEnvs never return terminated; trial boundaries are signaled
+    by info["new_trial"]. The adapter turns each trial into an episode: when
+    new_trial fires it reports terminated=True and attaches
+    info["episode"] = {"r", "l", "performance"?}, so SyncVectorEnv/RLTrainer
+    reset the agent's hidden state at trial boundaries and log per-trial
+    returns — no task-specific code needed.
+    make_env("neurogym:PerceptualDecisionMaking-v0", dt=100, timing={...})."""
+
+class PlumeEnv:  # in neuralrnn.rl.envs.plume (Singh 2023 port)
+    """Odor plume tracking over a replayed precomputed plume (25 Hz snapshots).
+    3-dim egocentric obs [wind_x, wind_y, odor]; continuous Box(2) action
+    [move, turn] (squash (tanh(a)+1)/2 applied in-env when squash_action=True).
+    Reward: tick -10/300 (+5x tick off-plume), +101 HOME (<=0.2 m), radial
+    step shaping, OOB penalty; termination HOME / OOB (stray>2 m) / 300 steps.
+    Curriculum kwargs: birthx/birthx_max (puff sparsity), qvar, diff_min/max
+    (start distribution), flipping, odor_scaling; fixed_x/y/angle/time_offset +
+    *_algo="fixed" for the evaluation grid. info["episode"] = {r, l, outcome}."""
+
+class MazeEnv:  # in neuralrnn.rl.envs.maze (Jensen, Hennequin & Mattar 2024 port)
+    """4x4 toroidal maze (recursive-backtracker walls + 3 extra openings) with
+    a hidden reward location resampled every episode — a meta-learning MDP:
+    maze knowledge lives in the weights, goal knowledge in the hidden state.
+    Discrete(5) actions: 0-3 cardinal moves (1.0 time unit; bumping a wall
+    stays put), 4 = think (planning_time=0.3, runs the bound WorldModelPlanner
+    and writes its 33-dim feedback into the next observation). Episode budget
+    50 time units; reaching the goal rewards 1 and teleports the agent to a
+    random non-goal cell (next trial). 88-dim obs: one-hot prev action (0:5),
+    prev reward (5), elapsed/budget (6), one-hot location (7:23), walls +x
+    (23:39), walls +y (39:55), planning feedback (55:88; zeros when no
+    rollout). Step info carries agent_loc, goal_loc, aux_targets (next-state,
+    reward-location class indices for A2CPredLoss), walls, and "rollout" (the
+    RolloutResult when a think action planned).
+    generate_maze(arena_size, n_holes, rng) builds the (16, 4) wall array."""
+
+# plume data layer: neuralrnn.rl.envs.plume_sim
+PLUME_DATASETS                    # constantx5b5 / noisy3x5b5 / switchNNx5b5 ...
+plume = load_or_generate_plume(name, data_dir)   # cached numpy sim (25 Hz)
+plume.puffs_at(k)  # -> (x, y, radius, puff_id); plume.wind_at(k)
+# deterministic plume centerline (port of the reference centerline_cli.py):
+plume.has_centerline
+cx, cy, ca = plume.centerline_at(k)         # polyline + angles at snapshot k
+ang = plume.centerline_angle_at(k, x)       # median tangent within half_width
+```
+
+### Agent: `ActorCriticModel`
+
+**Module**: `neuralrnn.models.actor_critic` (registered as `"actor_critic"`)
+
+```python
+class ActorCriticConfig(NeuralRNNConfig):
+    model_type = "actor_critic"
+    core_config: dict            # dict with "model_type" of ANY registered RNN core
+    action_dim: int
+    action_type: str = "discrete"        # "discrete" | "continuous" | "none" (critic-only)
+    policy_logit_scale: float = 1.0      # inverse policy temperature on logits
+    log_std_init: float = 0.0            # continuous only: state-independent log_std init
+    head_hidden_dims: tuple = ()         # hidden layers for BOTH heads; () = plain Linear
+    head_activation: str = "tanh"        # head hidden activation
+    head_init: str = "uniform"           # "uniform" (|U(0,1)|*scale/sqrt) | "orthogonal"
+                                         #   (hidden gain sqrt(2), actor-out 0.01, critic-out 1.0)
+    readout_e_only: bool = True          # heads read E units only (E-I cores)
+    actor_positive: bool = False         # clamp head weights >= 0 (project_constraints)
+    critic_positive: bool = False
+    core_input_positive: bool = False    # clamp core input weights >= 0
+    head_init_scale: float = 0.4         # |U(0,1)| * scale / sqrt(M_read) init
+    value_bias: bool = True
+    # auxiliary prediction head (e.g. Jensen-2024 world model); 0 = disabled
+    aux_head_out_dim: int = 0            # output size of the aux head
+    aux_head_hidden_dims: tuple = ()     # hidden layers of the aux head
+    aux_head_activation: str = "relu"
+    aux_input: str = "state_action"      # "state_action" = [h, onehot(a)]
+                                         #   (discrete only) | "state" = h
+    aux_slices: dict | None = None       # {name: (start, stop)} named logit
+                                         # slices (planners / sliced CE losses)
+
+class ActorCriticModel(NeuralDynamicsModel):
+    """Wraps a registered core (self.core) with actor/critic heads.
+    action_type="continuous": diagonal Gaussian policy (actor head mean +
+    learned state-independent log_std; any action squashing happens in the
+    ENVIRONMENT, so log-probs need no Jacobian correction). readout(z) returns
+    scaled logits (discrete) or the action mean (continuous).
+    Delegates recurrence/readout to the core, so all analysis tools work."""
+    def step(self, x_t, z_prev, done=None): ...
+        # -> (action, log_prob, entropy, value, z_next); done (B,) resets state
+        # action: (B,) long (discrete) or (B, action_dim) float (continuous)
+    def get_value(self, x_t, z_prev): ...
+    def value(self, z): ...              # V(z) from a hidden state (B, M) -> (B,)
+    def policy_mode(self, z): ...        # deterministic action (argmax / mean)
+    def evaluate_sequence(self, inputs, z0, dones, actions): ...
+        # batch-first BPTT replay -> (logps, entropies, values, states, z_T)
+        # return_aux=True also returns aux logits (B, T, D) for aux losses
+    def aux_logits(self, z, actions): ...  # aux head output from hidden states
+        # (B, M) + action indices (B,) -> (B, D); needs aux_head_out_dim > 0
+    def project_constraints(self): ...
+        # in-place abs() on actor/critic/core.input weights per config flags
+```
+
+### Returns, buffer, loss
+
+**Module**: `neuralrnn.rl.returns`
+
+```python
+class NStepReturns:  def compute(self, rewards, values, dones, next_value, gamma): ...  # (T,N) -> returns
+class GAE(gae_lambda=0.95):  # same interface -> (advantages, returns)
+def build_return_estimator("nstep" | "gae", gae_lambda=0.95)
+```
+
+**Module**: `neuralrnn.rl.buffers`
+
+```python
+class RecurrentRolloutBuffer(num_steps, num_envs, obs_shape, device="cpu"):
+    """Time-first (T, N, ...) rollout storage incl. chunk-initial state z_init."""
+    def add(self, step, obs, action, logprob, reward, done, value, z_init): ...
+    def compute_returns(self, estimator, next_value, next_done, gamma): ...
+    def iterate_minibatches(self, num_minibatches, rng): ...
+        # env-axis slices -> batch-first dicts (nB, T, ...) for evaluate_sequence
+```
+
+**Module**: `neuralrnn.rl.losses`
+
+All RL losses share one call signature so any of them drops into `RLTrainer`
+unchanged:
+
+```python
+loss, logs = loss_fn(new_logp, old_logp, advantages, new_values, old_values,
+                     returns, entropies, states=None)
+# all tensor args (B, T) except states (B, T, M), only used when activity_l2 > 0
+# logs keys: pg_loss, v_loss, entropy, approx_kl, old_approx_kl, clipfrac, activity_l2
+
+@register_rl_loss("ppo")
+class PPOLoss:
+    """CleanRL clipped surrogate. Defaults match Battista 2026:
+    clip_coef=0.1, vf_coef=0.5, ent_coef=0.01, clip_vloss=False,
+    norm_adv=False, activity_l2=0.0"""
+
+@register_rl_loss("reinforce")
+class ReinforceLoss:
+    """REINFORCE with a learned value baseline (Song, Yang & Wang 2017):
+    pg = -(advantages * new_logp).mean(), value MSE, optional entropy bonus.
+    old_logp/old_values ignored (no ratio, no clipping) — train strictly
+    on-policy with RLTrainingArguments(update_epochs=1, num_minibatches=1,
+    estimator="nstep"). Defaults: vf_coef=0.5, ent_coef=0.0, norm_adv=False,
+    activity_l2=0.0. approx_kl/old_approx_kl/clipfrac log as 0."""
+
+def build_rl_loss(name: str = "ppo", **kwargs)
+def register_rl_loss(name: str)          # class decorator
+RL_LOSS_REGISTRY: dict
+```
+
+Losses that need extra rollout signals declare `requires_aux = True` and take
+an additional `extras` keyword (`RLTrainer` wires it automatically):
+
+```python
+@register_rl_loss("a2c_pred")
+class A2CPredLoss:
+    """Jensen, Hennequin & Mattar (2024): REINFORCE with value baseline +
+    entropy bonus (gradient-equivalent to the paper's uniform-prior KL
+    regularizer) + cross-entropy on the agent's auxiliary (world-model) head:
+        loss = pg_coef*(-mean(A*logp)) + vf_coef*0.5*mean((V-R)^2)
+               - ent_coef*mean(H) + pred_coef*mean_s CE(aux[s], target_s)
+    extras provides aux_logits (B, T, D) — from evaluate_sequence(...,
+    return_aux=True) — and aux_targets (B, T, K) per-step class indices
+    collected by the trainer from info["aux_targets"] (column order follows
+    aux_slices insertion order). Requires the agent's aux head
+    (aux_head_out_dim > 0) and RLTrainingArguments(aux_target_dim=K).
+    Paper coefficients: pg_coef=1.0, vf_coef=0.05, ent_coef=0.05,
+    pred_coef=0.5; aux_slices default {"next_state": (0,16),
+    "reward": (17,33)}. Use with update_epochs=1, num_minibatches=1,
+    gamma=1.0, estimator="nstep" (strictly on-policy A2C)."""
+```
+
+### Trainer
+
+**Module**: `neuralrnn.rl.trainer`
+
+```python
+@dataclass
+class RLTrainingArguments:
+    total_timesteps: int = 1_000_000
+    num_envs: int = 32
+    num_steps: int = 128              # rollout length per env (batch = num_envs*num_steps)
+    estimator: str = "nstep"          # "nstep" | "gae"
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    num_epochs: int = 4
+    num_minibatches: int = 4          # env-axis slices
+    lr: float = 2.5e-4
+    anneal_lr: bool = False
+    adv_norm: str = "none"            # "none" | "rollout" (normalize advantages
+                                      # over the whole rollout before the epoch
+                                      # loop — the ikostrikov-PPO convention used
+                                      # e.g. by Singh-2023; per-minibatch norm is
+                                      # PPOLoss(norm_adv=True) instead)
+    adam_eps: float = 1e-5
+    weight_decay: float = 1e-6
+    max_grad_norm: float = 1.0
+    seed: int = 0
+    device: str = "cpu"               # CPU recommended for small recurrent agents
+    output_dir: str | None = None
+    eval_every: int | None = None     # updates between eval_fn calls
+    save_every: int | None = None
+    early_stop_metric: str | None = None
+    early_stop_threshold: float | None = None
+    progress_bar: bool = True
+    aux_target_dim: int = 0           # >0: collect per-step info["aux_targets"]
+                                      # (K class indices) into the buffer and
+                                      # pass them to losses with requires_aux
+    reset_at_update_start: bool = False  # reset all envs at each update start,
+                                      # so rollouts are episode-aligned
+                                      # (Jensen-2024 protocol)
+
+class RLTrainer:
+    def __init__(self, agent, envs, args, loss=None, eval_fn=None, post_step_hook=None):
+        """loss defaults to PPOLoss(); post_step_hook(agent) runs after each
+        optimizer step (default: agent.project_constraints() if present)."""
+    def train(self) -> dict: ...
+        # -> {"scalars": ..., "eval": [...]}; writes rl_training_args.json,
+        #    eval_history.json, history.json, training_curves.png, checkpoints
+        #    (save_every -> update_NNNN/, metric improvements -> best/, end -> final/)
+```
+
+### Rollout utilities
+
+**Module**: `neuralrnn.rl.rollout`
+
+```python
+def collect_episodes(agent, envs, n_episodes, deterministic=False, device="cpu",
+                     progress=False, keep_step_infos=False,
+                     obs_transform=None) -> list[dict]:
+    """Run evaluation episodes. Each dict: obs, states, actions, rewards,
+    values (np arrays) + info (terminal info["episode"]).
+    keep_step_infos=True also records step_infos (list of T per-step env info
+    dicts — required for planner/replay analyses). obs_transform is applied
+    to the observation BEFORE the agent sees it (e.g. zeroing the
+    plan-feedback slice for ablations); the recorded obs stays original."""
 ```

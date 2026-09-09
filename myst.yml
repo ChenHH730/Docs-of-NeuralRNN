@@ -61,7 +61,27 @@ project:
           title: 16. Connectome RNN
         - file: notebook/17_multi_area_rnn_paradigmA.ipynb
           title: 17. Multi-area RNN
-
+        - file: notebook/18_rl_rnn_paradigmA.ipynb
+          title: 18. Reinforcement Learning
+        - file: notebook/19_value_rnn_paradigmA.ipynb
+          title: 19. TD Learning
+        - file: notebook/s1_plumetracknets.ipynb
+          title: Plumetracknets
+        - file: notebook/s2_metalearning.ipynb
+          title: Metalearning
+        - file: notebook/s3_environment_chase.ipynb
+          title: Multi Agents
+        - file: notebook/s4_grid.ipynb
+          title: Grid Cell
+        - file: notebook/s5_tree_structure.ipynb
+          title: Tree Structure
+        - file: notebook/s6_evidence_asymmetry.ipynb
+          title: Observer Experience
+        - file: notebook/s7_free_recall.ipynb
+          title: Free Recall
+        - file: notebook/s8_manifold_and_circuit.ipynb
+          title: Manifold and Circuit
+          
     - title: API Documentation
       children:
         - file: api/reference.md
@@ -72,6 +92,8 @@ project:
         #   title: Models
         - file: notebook/objectives.ipynb
           title: Objective
+        - file: notebook/reinforcement_learning.ipynb
+          title: Reinforcement Learning
 
 site:
   # template: ./_templates/book-theme
